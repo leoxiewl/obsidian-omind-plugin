@@ -1,0 +1,9 @@
+{
+  "id": "omind",
+  "name": "OMind",
+  "version": "0.1.0",
+  "minAppVersion": "1.7.2",
+  "description": "Edit Markdown outlines as XMind-inspired mind maps with native Obsidian links.",
+  "author": "Leo",
+  "isDesktopOnly": false
+}

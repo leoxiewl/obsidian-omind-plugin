@@ -29,6 +29,11 @@ import {
 import { DocumentHistory } from "../core/history";
 import { tokenizeWikiLinks } from "../links/wiki-link";
 import {
+  findWikiLinkQuery,
+  rankWikiLinkCandidates,
+  type WikiLinkQuery,
+} from "../links/wiki-link-suggestions";
+import {
   OMindParseError,
   parseOMindMarkdown,
   serializeOMindMarkdown,
@@ -95,6 +100,15 @@ export class OMindView extends ItemView {
   private draggedNodeId: string | null = null;
   private saving = false;
   private loadError: string | null = null;
+  private linkSuggestionEl: HTMLElement | null = null;
+  private linkSuggestionEditor: HTMLTextAreaElement | null = null;
+  private linkSuggestionSearchEl: HTMLInputElement | null = null;
+  private linkSuggestionListEl: HTMLElement | null = null;
+  private linkSuggestionCountEl: HTMLElement | null = null;
+  private linkSuggestionAllFiles: TFile[] = [];
+  private linkSuggestionFiles: TFile[] = [];
+  private linkSuggestionIndex = 0;
+  private linkSuggestionContext: WikiLinkQuery | null = null;
 
   constructor(
     leaf: WorkspaceLeaf,
@@ -121,6 +135,7 @@ export class OMindView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this.closeWikiLinkSuggestions();
     if (this.saveTimer !== null) {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = null;
@@ -242,6 +257,7 @@ export class OMindView extends ItemView {
   }
 
   private render(): void {
+    this.closeWikiLinkSuggestions();
     if (!this.shellEl) {
       this.renderShell();
       return;
@@ -667,12 +683,33 @@ export class OMindView extends ItemView {
       editor.addEventListener("input", () => {
         this.editingDraft = editor.value;
         editor.style.setProperty("--omind-editor-height", `${Math.max(30, editor.scrollHeight)}px`);
+        this.updateWikiLinkSuggestions(editor);
       });
       editor.addEventListener("click", (event) => event.stopPropagation());
       editor.addEventListener("dblclick", (event) => event.stopPropagation());
-      editor.addEventListener("keydown", (event) => this.handleEditorKeydown(event, node.id));
+      editor.addEventListener("keyup", (event) => {
+        if (
+          event.key === "ArrowLeft" ||
+          event.key === "ArrowRight" ||
+          event.key === "Home" ||
+          event.key === "End"
+        ) {
+          this.updateWikiLinkSuggestions(editor);
+        }
+      });
+      editor.addEventListener("keydown", (event) =>
+        this.handleEditorKeydown(event, node.id, editor),
+      );
       editor.addEventListener("blur", () => {
         window.setTimeout(() => {
+          const activeElement = editor.ownerDocument.activeElement;
+          if (
+            activeElement &&
+            this.linkSuggestionEl?.contains(activeElement)
+          ) {
+            return;
+          }
+          this.closeWikiLinkSuggestions();
           if (this.editingId === node.id) this.commitEditing();
         }, 0);
       });
@@ -680,6 +717,7 @@ export class OMindView extends ItemView {
         editor.focus();
         editor.setSelectionRange(editor.value.length, editor.value.length);
         editor.style.setProperty("--omind-editor-height", `${Math.max(30, editor.scrollHeight)}px`);
+        this.updateWikiLinkSuggestions(editor);
       }, 0);
       return;
     }
@@ -742,8 +780,15 @@ export class OMindView extends ItemView {
     });
   }
 
-  private handleEditorKeydown(event: KeyboardEvent, nodeId: string): void {
+  private handleEditorKeydown(
+    event: KeyboardEvent,
+    nodeId: string,
+    editor: HTMLTextAreaElement,
+  ): void {
     event.stopPropagation();
+    if (this.handleWikiLinkSuggestionKeydown(event, editor)) {
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       this.cancelEditing();
@@ -765,6 +810,281 @@ export class OMindView extends ItemView {
       this.selectOnly(nodeId);
       this.addSibling("after");
     }
+  }
+
+  private updateWikiLinkSuggestions(editor: HTMLTextAreaElement): void {
+    const context = findWikiLinkQuery(editor.value, editor.selectionStart);
+    if (!context) {
+      this.closeWikiLinkSuggestions();
+      return;
+    }
+
+    if (
+      this.linkSuggestionEl &&
+      this.linkSuggestionEditor === editor &&
+      this.linkSuggestionSearchEl
+    ) {
+      this.linkSuggestionContext = context;
+      this.linkSuggestionSearchEl.value = context.query;
+      this.refreshWikiLinkSuggestionResults(context.query);
+      this.positionWikiLinkSuggestions(editor, this.linkSuggestionEl);
+      return;
+    }
+
+    const allFiles = this.app.vault.getMarkdownFiles();
+    this.closeWikiLinkSuggestions();
+    this.linkSuggestionEditor = editor;
+    this.linkSuggestionContext = context;
+    this.linkSuggestionAllFiles = allFiles;
+    this.linkSuggestionIndex = 0;
+
+    const popover = this.containerEl.doc.body.createDiv({
+      cls: "omind-link-suggestions",
+      attr: {
+        role: "listbox",
+        "aria-label": "Obsidian notes",
+      },
+    });
+    this.linkSuggestionEl = popover;
+
+    const header = popover.createDiv({ cls: "omind-link-suggestions-header" });
+    header.createSpan({ text: "Link a note" });
+    header.createSpan({
+      text: `${allFiles.length} Markdown file${allFiles.length === 1 ? "" : "s"}`,
+    });
+
+    const search = popover.createDiv({
+      cls: "omind-link-suggestions-search",
+    });
+    const searchIcon = search.createSpan({
+      cls: "omind-link-suggestions-search-icon",
+    });
+    setIcon(searchIcon, "search");
+    const searchInput = search.createEl("input", {
+      cls: "omind-link-suggestions-search-input",
+      attr: {
+        type: "search",
+        placeholder: "Search all notes…",
+        "aria-label": "Search all Markdown files",
+        autocomplete: "off",
+        spellcheck: "false",
+      },
+    });
+    searchInput.value = context.query;
+    this.linkSuggestionSearchEl = searchInput;
+    const count = search.createSpan({
+      cls: "omind-link-suggestions-match-count",
+    });
+    this.linkSuggestionCountEl = count;
+
+    searchInput.addEventListener("input", () => {
+      this.refreshWikiLinkSuggestionResults(searchInput.value);
+    });
+    searchInput.addEventListener("click", (event) => event.stopPropagation());
+    searchInput.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      const handled = this.handleWikiLinkSuggestionKeydown(event, editor);
+      if (handled && event.key === "Escape") {
+        editor.focus();
+      }
+    });
+    searchInput.addEventListener("blur", () => {
+      window.setTimeout(() => {
+        const activeElement = editor.ownerDocument.activeElement;
+        if (
+          activeElement === editor ||
+          (activeElement && this.linkSuggestionEl?.contains(activeElement))
+        ) {
+          return;
+        }
+        this.closeWikiLinkSuggestions();
+        if (this.editingId) this.commitEditing();
+      }, 0);
+    });
+
+    this.linkSuggestionListEl = popover.createDiv({
+      cls: "omind-link-suggestions-list",
+    });
+    this.refreshWikiLinkSuggestionResults(context.query);
+
+    editor.setAttribute("aria-expanded", "true");
+    this.positionWikiLinkSuggestions(editor, popover);
+    searchInput.focus({ preventScroll: true });
+    searchInput.setSelectionRange(
+      searchInput.value.length,
+      searchInput.value.length,
+    );
+  }
+
+  private refreshWikiLinkSuggestionResults(query: string): void {
+    const list = this.linkSuggestionListEl;
+    if (!list) return;
+
+    this.linkSuggestionFiles = rankWikiLinkCandidates(
+      this.linkSuggestionAllFiles,
+      query,
+      12,
+    );
+    this.linkSuggestionIndex = 0;
+    list.empty();
+    if (this.linkSuggestionCountEl) {
+      this.linkSuggestionCountEl.setText(
+        this.linkSuggestionFiles.length.toString(),
+      );
+    }
+
+    if (this.linkSuggestionFiles.length === 0) {
+      list.createDiv({
+        cls: "omind-link-suggestions-empty",
+        text: "No matching notes",
+      });
+      return;
+    }
+
+    this.linkSuggestionFiles.forEach((file, index) => {
+      const item = list.createDiv({
+        cls: `omind-link-suggestion${index === 0 ? " is-selected" : ""}`,
+        attr: {
+          role: "option",
+          "aria-selected": (index === 0).toString(),
+        },
+      });
+      item.dataset.index = index.toString();
+      const icon = item.createSpan({ cls: "omind-link-suggestion-icon" });
+      setIcon(icon, "file-text");
+      const copy = item.createDiv({ cls: "omind-link-suggestion-copy" });
+      copy.createDiv({
+        cls: "omind-link-suggestion-name",
+        text: file.basename,
+      });
+      copy.createDiv({
+        cls: "omind-link-suggestion-path",
+        text: file.parent?.path || "Vault root",
+      });
+      item.addEventListener("pointerdown", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      });
+      item.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this.linkSuggestionIndex = index;
+        const editor = this.linkSuggestionEditor;
+        if (editor) this.insertWikiLinkSuggestion(editor);
+      });
+    });
+  }
+
+  private positionWikiLinkSuggestions(
+    editor: HTMLTextAreaElement,
+    popover: HTMLElement,
+  ): void {
+    const rect = editor.getBoundingClientRect();
+    const view = editor.ownerDocument.defaultView ?? window;
+    const width = Math.min(420, Math.max(290, rect.width));
+    const left = Math.min(
+      Math.max(8, rect.left),
+      Math.max(8, view.innerWidth - width - 8),
+    );
+    popover.style.width = `${width}px`;
+    popover.style.left = `${left}px`;
+    popover.style.top = `${rect.bottom + 8}px`;
+
+    const popupRect = popover.getBoundingClientRect();
+    if (popupRect.bottom > view.innerHeight - 8) {
+      popover.style.top = `${Math.max(8, rect.top - popupRect.height - 8)}px`;
+    }
+  }
+
+  private handleWikiLinkSuggestionKeydown(
+    event: KeyboardEvent,
+    editor: HTMLTextAreaElement,
+  ): boolean {
+    if (!this.linkSuggestionEl || this.linkSuggestionEditor !== editor) {
+      return false;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      this.closeWikiLinkSuggestions();
+      return true;
+    }
+    if (this.linkSuggestionFiles.length === 0) {
+      return false;
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const direction = event.key === "ArrowDown" ? 1 : -1;
+      this.linkSuggestionIndex =
+        (this.linkSuggestionIndex + direction + this.linkSuggestionFiles.length) %
+        this.linkSuggestionFiles.length;
+      this.updateWikiLinkSuggestionSelection();
+      return true;
+    }
+    if (
+      event.key === "Tab" ||
+      (event.key === "Enter" &&
+        !event.shiftKey &&
+        !event.metaKey &&
+        !event.ctrlKey)
+    ) {
+      event.preventDefault();
+      this.insertWikiLinkSuggestion(editor);
+      return true;
+    }
+    return false;
+  }
+
+  private updateWikiLinkSuggestionSelection(): void {
+    const items =
+      this.linkSuggestionEl?.querySelectorAll<HTMLElement>(
+        ".omind-link-suggestion",
+      ) ?? [];
+    Array.from(items).forEach((item, index) => {
+      const selected = index === this.linkSuggestionIndex;
+      item.toggleClass("is-selected", selected);
+      item.setAttribute("aria-selected", selected.toString());
+      if (selected) item.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  private insertWikiLinkSuggestion(editor: HTMLTextAreaElement): void {
+    const file = this.linkSuggestionFiles[this.linkSuggestionIndex];
+    const context = this.linkSuggestionContext;
+    if (!file || !context) return;
+
+    const linkText = this.app.metadataCache.fileToLinktext(
+      file,
+      this.file?.path ?? "",
+      true,
+    );
+    const insertion = `[[${linkText}]]`;
+    editor.value =
+      editor.value.slice(0, context.start) +
+      insertion +
+      editor.value.slice(context.end);
+    const caret = context.start + insertion.length;
+    editor.setSelectionRange(caret, caret);
+    this.editingDraft = editor.value;
+    editor.style.setProperty(
+      "--omind-editor-height",
+      `${Math.max(30, editor.scrollHeight)}px`,
+    );
+    this.closeWikiLinkSuggestions();
+    editor.focus();
+  }
+
+  private closeWikiLinkSuggestions(): void {
+    this.linkSuggestionEditor?.setAttribute("aria-expanded", "false");
+    this.linkSuggestionEl?.remove();
+    this.linkSuggestionEl = null;
+    this.linkSuggestionEditor = null;
+    this.linkSuggestionSearchEl = null;
+    this.linkSuggestionListEl = null;
+    this.linkSuggestionCountEl = null;
+    this.linkSuggestionAllFiles = [];
+    this.linkSuggestionFiles = [];
+    this.linkSuggestionIndex = 0;
+    this.linkSuggestionContext = null;
   }
 
   private handleKeydown(event: KeyboardEvent): void {
